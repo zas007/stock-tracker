@@ -19,7 +19,7 @@ import subprocess, json, gspread, sys, os, time, re
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 
-VERSION = "v11.76"  # ← 每次 commit 只改這裡
+VERSION = "v11.77"  # ← 每次 commit 只改這裡
 
 # ★ v10：從獨立設定檔載入所有參數
 try:
@@ -86,6 +86,7 @@ try:
     # ★ v11.75 推薦股風險提示（只顯示、不計分）／大盤趨勢橫幅／個股 β 與壓力測試
     RISK_TAG_MA_PCT          = getattr(_cfg, "RISK_TAG_MA_PCT", -15.0)    # 距月線 ≤ 此值 → 🔻弱勢
     RISK_TAG_AMP_PCT         = getattr(_cfg, "RISK_TAG_AMP_PCT", 10.0)    # 當日振幅 ≥ 此值 → 🌪高波動
+    RISK_TAG_EVENT_ENABLED   = getattr(_cfg, "RISK_TAG_EVENT_ENABLED", True)  # ★ v11.77 近 EVENT_WINDOW_DAYS+1 日有個股單日 ≥ EVENT_STOCK_MOVE_PCT → ⚡事件窗
     TREND_BANNER_ENABLED     = getattr(_cfg, "TREND_BANNER_ENABLED", True)  # 警訊列尾端附加大盤均線趨勢文字
     BETA_WINDOW              = getattr(_cfg, "BETA_WINDOW", 60)           # 個股 β／最大單日跌幅取最近幾筆日報酬
     BETA_MIN_PAIRS           = getattr(_cfg, "BETA_MIN_PAIRS", 30)        # 對齊後日報酬少於此數則不算 β
@@ -142,6 +143,7 @@ except ImportError:
     STOP_BELOW_PCT           = 3.0
     RISK_TAG_MA_PCT          = -15.0
     RISK_TAG_AMP_PCT         = 10.0
+    RISK_TAG_EVENT_ENABLED   = True
     TREND_BANNER_ENABLED     = True
     BETA_WINDOW              = 60
     BETA_MIN_PAIRS           = 30
@@ -1134,12 +1136,15 @@ def _stock_series(code, date_str, price):
     return series
 
 
-def risk_tag_text(price, vals, amp):
+def risk_tag_text(price, vals, amp, series=None):
     """
     ★ v11.75 推薦股風險提示（只顯示、不計分）。
       🔻弱勢：現價距月線(20日) ≤ RISK_TAG_MA_PCT（預設 -15%）
       🌪高波動：當日振幅 ≥ RISK_TAG_AMP_PCT（預設 10%）
-    兩個都符合就都顯示；都沒符合或資料不足回傳空字串。
+      ⚡事件窗（★ v11.77）：最近 EVENT_WINDOW_DAYS+1 個交易日（含今日）內，該股有單日（收盤對收盤）
+        漲跌幅絕對值 ≥ EVENT_STOCK_MOVE_PCT（預設 7%）→ 均線／月線位置參考性低；最多列最近 2 次。
+        需傳 series（[(YYYY/MM/DD, close)…] 舊→新）；沒傳或 RISK_TAG_EVENT_ENABLED=False 就不判斷。
+    都符合就都顯示（以「｜」連接）；都沒符合或資料不足回傳空字串。
     """
     tags = []
     ma20 = _sma(vals, 20) if vals else None
@@ -1149,6 +1154,10 @@ def risk_tag_text(price, vals, amp):
             tags.append(f"🔻弱勢（距月線 {pct:+.1f}%）")
     if amp is not None and amp >= RISK_TAG_AMP_PCT:
         tags.append(f"🌪高波動（振幅 {amp:.1f}%）")
+    if RISK_TAG_EVENT_ENABLED and series and len(series) >= 2:
+        _hits = event_window_triggers(series, EVENT_STOCK_MOVE_PCT)[:2]       # 新→舊
+        if _hits:
+            tags.append("⚡事件窗（" + "、".join(f"{d[5:]} {r:+.1f}%" for _off, d, r in _hits) + "）")
     return "｜".join(tags)
 
 
@@ -1258,7 +1267,7 @@ def attach_ma20_suffix(rec_rows, date_str, labels=None):
                                     "dates": [d for d, _ in series]})
             # ★ v11.75 風險提示（資料不足或沒符合條件就留空；任何錯誤都不影響後面的月線附加）
             try:
-                _rt = risk_tag_text(price, vals, _parse_pct_cell(r[REC_IDX["振幅%"]]))
+                _rt = risk_tag_text(price, vals, _parse_pct_cell(r[REC_IDX["振幅%"]]), series)
                 r[REC_IDX["風險提示"]] = _rt
                 if _rt:
                     risk_hits.append(f"{r[REC_IDX['股票名稱']]}")
@@ -1275,7 +1284,8 @@ def attach_ma20_suffix(rec_rows, date_str, labels=None):
             print(f"  ⚠️ 月線計算失敗（{r[REC_IDX['代號']]}）：{e}")
     print(f"  📏 個股月線：{ok}/{len(rec_rows)} 檔已附加月線位置")
     print(f"  🚩 風險提示：{len(risk_hits)}/{len(rec_rows)} 檔有標記"
-          f"（距月線 ≤ {RISK_TAG_MA_PCT:g}% 或 振幅 ≥ {RISK_TAG_AMP_PCT:g}%）"
+          f"（距月線 ≤ {RISK_TAG_MA_PCT:g}% 或 振幅 ≥ {RISK_TAG_AMP_PCT:g}%"
+          + (f" 或 近 {EVENT_WINDOW_DAYS + 1} 日單日 ±{EVENT_STOCK_MOVE_PCT:g}%" if RISK_TAG_EVENT_ENABLED else "") + "）"
           + (f"：{'、'.join(risk_hits)}" if risk_hits else ""))
 
 
