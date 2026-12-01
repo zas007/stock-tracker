@@ -26,3 +26,4 @@ intraday_state.json
 intraday_log.txt
 intraday_monitor.lock
 tg_bot.lock
+index_cache_bt.json

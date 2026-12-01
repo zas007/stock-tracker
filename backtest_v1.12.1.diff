@@ -1,0 +1,149 @@
+--- backtest.py (v1.12)	2026-12-01 10:38:15.781159791 +0000
++++ backtest.py (v1.12.1)	2026-12-01 10:38:34.400083318 +0000
+@@ -1,6 +1,6 @@
+ """
+ 台灣股市三大法人買超推薦回測腳本 — backtest.py
+-版本：v1.12
++版本：v1.12.1
+ 
+ 用途：
+   對歷史推薦重建評分，比對 T+1/T+2/T+3 實際漲跌，
+@@ -71,6 +71,12 @@
+        （✅站上月線／🟡反彈未達月線／🔴跌破月線，與主程式 ma_position_label 同義），
+        新增【大盤位置 × T+1／T+3 勝率】與【大盤超額報酬（個股報酬 − 同期大盤報酬）】切面。
+        沒有網路或 FMTQIK 取不到時，這幾個切面歸「未知」，其餘切面不受影響
++  ✅ ★ v1.12.1（2026/12/01）加權指數抓取補強：全史回測時 4~9 月沒抓到、只有 10 月以後有指數，
++     大盤位置切面只剩 11/3 之後有標籤。改為：
++     └ 逐月印出抓取結果（✅ 成功／💾 快取／⚠️ 失敗），失敗月份最多重試 3 次（間隔 5、10 秒）
++     └ 成功的「過去月份」存本機快取 index_cache_bt.json（放在 backtest.py 同一資料夾），下次不再重抓；
++       當月資料未完整，不進快取
++     └ 結尾列出仍抓不到的月份；--refresh-index 可忽略快取重抓
+   ⚠️  樣本 < 20 筆時勝率標注「樣本不足」
+ 
+ 注意：
+@@ -206,10 +212,33 @@
+     return out
+ 
+ 
+-def load_index_closes(start_date, end_date, extra_months=2):
++INDEX_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index_cache_bt.json")
++
++
++def _load_index_cache():
++    """★ v1.12.1 讀本機快取 {YYYYMM: {YYYY/MM/DD: 收盤}}；任何問題回傳 {}。"""
++    try:
++        with open(INDEX_CACHE_FILE, encoding="utf-8") as f:
++            data = json.load(f)
++        return data if isinstance(data, dict) else {}
++    except Exception:
++        return {}
++
++
++def _save_index_cache(cache):
++    try:
++        with open(INDEX_CACHE_FILE, "w", encoding="utf-8") as f:
++            json.dump(cache, f, ensure_ascii=False)
++    except Exception as e:
++        print(f"  ⚠️ 加權指數快取寫入失敗（不影響回測）：{e}")
++
++
++def load_index_closes(start_date, end_date, extra_months=2, use_cache=True):
+     """
+     ★ v1.12 回傳 {YYYY/MM/DD: 加權指數收盤}。start_date／end_date 為 YYYY/MM/DD。
+-    往前多抓 extra_months 個月，讓最早的推薦日也算得出月線(20日)。每月之間停 1.5 秒；任何失敗回傳已抓到的部分。
++    往前多抓 extra_months 個月，讓最早的推薦日也算得出月線(20日)。
++    ★ v1.12.1 逐月印結果；失敗月份重試 3 次（間隔 5、10 秒）；過去月份成功後存快取，下次直接讀。
++    任何失敗回傳已抓到的部分。
+     """
+     try:
+         d0 = datetime.strptime(start_date, "%Y/%m/%d").replace(day=1)
+@@ -218,19 +247,49 @@
+         return {}
+     for _ in range(extra_months):
+         d0 = (d0 - timedelta(days=1)).replace(day=1)
+-    closes, d, first = {}, d0, True
++    months, d = [], d0
+     while d <= d1:
+-        if not first:
+-            time.sleep(1.5)
+-        first = False
+-        closes.update(_fmtqik_month_closes(d.strftime("%Y%m%d")))
++        months.append(d.strftime("%Y%m"))
+         d = (d.replace(day=28) + timedelta(days=4)).replace(day=1)
++
++    today_ym = datetime.now().strftime("%Y%m")
++    cache    = _load_index_cache() if use_cache else {}
++    dirty    = False
++    closes, failed, first_net = {}, [], True
++    for ym in months:
++        if use_cache and ym < today_ym and cache.get(ym):
++            closes.update(cache[ym])
++            print(f"  💾 {ym} 快取 {len(cache[ym])} 個交易日")
++            continue
++        got = {}
++        for attempt in range(1, 4):
++            if not first_net:
++                time.sleep(1.5 if attempt == 1 else 5 * (attempt - 1))
++            first_net = False
++            got = _fmtqik_month_closes(ym + "01")
++            if got:
++                break
++            print(f"  ⚠️ {ym} 第 {attempt} 次抓取失敗" + ("，重試..." if attempt < 3 else ""))
++        if got:
++            closes.update(got)
++            print(f"  ✅ {ym} 抓到 {len(got)} 個交易日")
++            if ym < today_ym:
++                cache[ym] = got
++                dirty = True
++        else:
++            failed.append(ym)
++    if dirty:
++        _save_index_cache(cache)
++
+     dates = sorted(closes)
++    print(f"  ✅ 加權指數共 {len(closes)} 個交易日（{dates[0] if dates else '—'} ~ {dates[-1] if dates else '—'}）")
++    if failed:
++        print(f"  ⚠️ 仍抓不到的月份：{', '.join(failed)}（該月與之後 20 個交易日內的推薦日，大盤位置會標「未知」；"
++              f"可稍後重跑，已成功的月份會走快取）")
+     gaps = [(a, b) for a, b in zip(dates, dates[1:])
+-            if (datetime.strptime(b, "%Y/%m/%d") - datetime.strptime(a, "%Y/%m/%d")).days > 7]
+-    print(f"  ✅ 加權指數 {len(closes)} 個交易日（{dates[0] if dates else '—'} ~ {dates[-1] if dates else '—'}）")
++            if (datetime.strptime(b, "%Y/%m/%d") - datetime.strptime(a, "%Y/%m/%d")).days > 10]
+     if gaps:
+-        print(f"  ⚠️ 加權指數有缺月（{gaps[:3]}…），缺口附近的月線／超額報酬可能不準")
++        print(f"  ⚠️ 加權指數有缺口（{gaps[:3]}…），缺口附近的月線／超額報酬可能不準")
+     return closes
+ 
+ 
+@@ -1387,7 +1446,7 @@
+ # ── 主流程 ─────────────────────────────────────────────────────
+ 
+ def main():
+-    parser = argparse.ArgumentParser(description="台灣股市推薦回測腳本 v1.12")
++    parser = argparse.ArgumentParser(description="台灣股市推薦回測腳本 v1.12.1")
+     parser.add_argument("--days",    type=int, default=0,
+                         help="只回測最近 N 天的推薦（0 = 全部）")
+     parser.add_argument("--dry-run", action="store_true",
+@@ -1396,10 +1455,12 @@
+                         help="★ v1.1 單股回測模式（讀「回測設定」工作表）")
+     parser.add_argument("--no-index", action="store_true",
+                         help="★ v1.12 不抓加權指數（FMTQIK），大盤位置／超額報酬切面歸「未知」")
++    parser.add_argument("--refresh-index", action="store_true",
++                        help="★ v1.12.1 忽略加權指數本機快取（index_cache_bt.json），全部重抓")
+     args = parser.parse_args()
+ 
+     print("=" * 50)
+-    print("  台灣股市推薦回測腳本 v1.12")
++    print("  台灣股市推薦回測腳本 v1.12.1")
+     print("=" * 50)
+ 
+     # ── dry-run 快速驗證 ──
+@@ -1499,7 +1560,7 @@
+         print("\n📏 抓加權指數（FMTQIK）...")
+         _rd = sorted(r["rec_date"] for r in detail_rows if r.get("rec_date"))
+         try:
+-            _closes = load_index_closes(_rd[0], _rd[-1]) if _rd else {}
++            _closes = load_index_closes(_rd[0], _rd[-1], use_cache=not args.refresh_index) if _rd else {}
+         except Exception as e:
+             print(f"  ⚠️ 加權指數抓取失敗，大盤切面歸「未知」：{e}")
+             _closes = {}

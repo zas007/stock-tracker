@@ -1,6 +1,6 @@
 """
 台灣股市三大法人買超推薦回測腳本 — backtest.py
-版本：v1.11
+版本：v1.12.1
 
 用途：
   對歷史推薦重建評分，比對 T+1/T+2/T+3 實際漲跌，
@@ -58,6 +58,25 @@
   ✅ ★ v1.11：【融資健康度 × T+1 勝率】切面的數字類別（如 -146、13）一律歸「未知」
      └ 2026/06/22~08/11 約 408 筆舊資料（v11.23 以前）的「融資健康度」欄存的是數字不是標籤，
        之前會變成一堆數字分類；只改這個切面的顯示，評分與其他切面不變
+  ✅ ★ v1.12（備忘錄 T38／T42／T46 回測修正，2026/11/30 分析結論）
+     └ 「推薦收盤買 vs 建議買進低點買」原算法直接以「建議買進低」當進場價、沒有檢查價格是否真的買得到：
+       買進低 < 推薦收盤的樣本（要等回檔）勝率虛高，買進低 ≥ 推薦收盤的樣本（收盤已跌破區間，
+       市價就比建議價低）勝率虛低，兩批相反偏誤平均後的數字沒有意義（2026/11/3~11/19 T+1：47% 對 33%）。
+       原切面保留但標題加註，並新增：
+       ① 【買進低點位置拆分】買進低 < / ≥ 推薦收盤各自的 T+1/T+3/T+5
+       ② 【掛單成交代理】收盤 ≤ 建議買進低 才算成交（成交價＝買進低）；買進低 ≥ 收盤則直接收盤市價買；
+          掛單有效期 T+1 / T+1~2 / T+1~3，出場 T+3 或 T+5（出場日一律晚於成交日）。
+          限制：只有收盤價、沒有盤中最低價，盤中碰到但收盤沒到的單算「未成交」，成交率偏保守
+     └ 新增大盤切面（--no-index 可略過）：抓 FMTQIK 加權指數，推薦日收盤對月線(20日)／5日線分三態
+       （✅站上月線／🟡反彈未達月線／🔴跌破月線，與主程式 ma_position_label 同義），
+       新增【大盤位置 × T+1／T+3 勝率】與【大盤超額報酬（個股報酬 − 同期大盤報酬）】切面。
+       沒有網路或 FMTQIK 取不到時，這幾個切面歸「未知」，其餘切面不受影響
+  ✅ ★ v1.12.1（2026/12/01）加權指數抓取補強：全史回測時 4~9 月沒抓到、只有 10 月以後有指數，
+     大盤位置切面只剩 11/3 之後有標籤。改為：
+     └ 逐月印出抓取結果（✅ 成功／💾 快取／⚠️ 失敗），失敗月份最多重試 3 次（間隔 5、10 秒）
+     └ 成功的「過去月份」存本機快取 index_cache_bt.json（放在 backtest.py 同一資料夾），下次不再重抓；
+       當月資料未完整，不進快取
+     └ 結尾列出仍抓不到的月份；--refresh-index 可忽略快取重抓
   ⚠️  樣本 < 20 筆時勝率標注「樣本不足」
 
 注意：
@@ -65,7 +84,7 @@
   資料來源為「推薦歷史」工作表（由主程式 _archive_performance 自動寫入）。
 """
 
-import os, sys, json, re, argparse, statistics
+import os, sys, json, re, argparse, statistics, time
 from datetime import datetime, timedelta
 
 # ── 載入設定 ──────────────────────────────────────────────────
@@ -167,6 +186,150 @@ def _next_trading_days(date_str, n=3):
             result.append(d.strftime("%Y%m%d"))
             count += 1
     return result
+
+
+# ── ★ v1.12 加權指數（FMTQIK）：大盤位置與超額報酬 ─────────────
+
+def _fmtqik_month_closes(ymd):
+    """抓 ymd 所在月份的 FMTQIK，回傳 {YYYY/MM/DD: 加權指數收盤}；失敗回傳 {}（與主程式同一格式）。"""
+    url = f"https://www.twse.com.tw/rwd/zh/afterTrading/FMTQIK?date={ymd}&response=json"
+    text = curl_get(url)
+    out = {}
+    if not text or text.startswith("<"):
+        return out
+    try:
+        data = json.loads(text)
+    except Exception:
+        return out
+    if data.get("stat") != "OK":
+        return out
+    for row in data.get("data") or data.get("aaData") or []:
+        try:
+            y, m, d = str(row[0]).strip().split("/")
+            out[f"{int(y) + 1911:04d}/{int(m):02d}/{int(d):02d}"] = float(str(row[4]).replace(",", ""))
+        except Exception:
+            continue
+    return out
+
+
+INDEX_CACHE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "index_cache_bt.json")
+
+
+def _load_index_cache():
+    """★ v1.12.1 讀本機快取 {YYYYMM: {YYYY/MM/DD: 收盤}}；任何問題回傳 {}。"""
+    try:
+        with open(INDEX_CACHE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_index_cache(cache):
+    try:
+        with open(INDEX_CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"  ⚠️ 加權指數快取寫入失敗（不影響回測）：{e}")
+
+
+def load_index_closes(start_date, end_date, extra_months=2, use_cache=True):
+    """
+    ★ v1.12 回傳 {YYYY/MM/DD: 加權指數收盤}。start_date／end_date 為 YYYY/MM/DD。
+    往前多抓 extra_months 個月，讓最早的推薦日也算得出月線(20日)。
+    ★ v1.12.1 逐月印結果；失敗月份重試 3 次（間隔 5、10 秒）；過去月份成功後存快取，下次直接讀。
+    任何失敗回傳已抓到的部分。
+    """
+    try:
+        d0 = datetime.strptime(start_date, "%Y/%m/%d").replace(day=1)
+        d1 = datetime.strptime(end_date, "%Y/%m/%d").replace(day=1)
+    except Exception:
+        return {}
+    for _ in range(extra_months):
+        d0 = (d0 - timedelta(days=1)).replace(day=1)
+    months, d = [], d0
+    while d <= d1:
+        months.append(d.strftime("%Y%m"))
+        d = (d.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+    today_ym = datetime.now().strftime("%Y%m")
+    cache    = _load_index_cache() if use_cache else {}
+    dirty    = False
+    closes, failed, first_net = {}, [], True
+    for ym in months:
+        if use_cache and ym < today_ym and cache.get(ym):
+            closes.update(cache[ym])
+            print(f"  💾 {ym} 快取 {len(cache[ym])} 個交易日")
+            continue
+        got = {}
+        for attempt in range(1, 4):
+            if not first_net:
+                time.sleep(1.5 if attempt == 1 else 5 * (attempt - 1))
+            first_net = False
+            got = _fmtqik_month_closes(ym + "01")
+            if got:
+                break
+            print(f"  ⚠️ {ym} 第 {attempt} 次抓取失敗" + ("，重試..." if attempt < 3 else ""))
+        if got:
+            closes.update(got)
+            print(f"  ✅ {ym} 抓到 {len(got)} 個交易日")
+            if ym < today_ym:
+                cache[ym] = got
+                dirty = True
+        else:
+            failed.append(ym)
+    if dirty:
+        _save_index_cache(cache)
+
+    dates = sorted(closes)
+    print(f"  ✅ 加權指數共 {len(closes)} 個交易日（{dates[0] if dates else '—'} ~ {dates[-1] if dates else '—'}）")
+    if failed:
+        print(f"  ⚠️ 仍抓不到的月份：{', '.join(failed)}（該月與之後 20 個交易日內的推薦日，大盤位置會標「未知」；"
+              f"可稍後重跑，已成功的月份會走快取）")
+    gaps = [(a, b) for a, b in zip(dates, dates[1:])
+            if (datetime.strptime(b, "%Y/%m/%d") - datetime.strptime(a, "%Y/%m/%d")).days > 10]
+    if gaps:
+        print(f"  ⚠️ 加權指數有缺口（{gaps[:3]}…），缺口附近的月線／超額報酬可能不準")
+    return closes
+
+
+def ma_position_label(close, ma5, ma20):
+    """依收盤、5日線、月線回傳位置標籤（與 fetch_and_update.ma_position_label short=False 同義）；缺月線回傳空字串。"""
+    if not close or not ma20:
+        return ""
+    if close >= ma20:
+        return "✅ 站上月線"
+    if ma5 and close >= ma5:
+        return "🟡 反彈未達月線（已站上5日線）"
+    return "🔴 跌破月線（5日線下）"
+
+
+def attach_market_context(detail_rows, closes):
+    """
+    ★ v1.12 為每筆明細補兩類欄位（推薦日收盤已知，所以用推薦日當天的均線，沒有未來資訊）：
+      mkt_lbl：推薦日大盤位置（站上月線／反彈未達月線／跌破月線／未知）
+      ex1~ex5：T+N 超額報酬（pp）＝ 個股 T+N 損益 − 同期加權指數漲跌幅（推薦日收盤 → 第 N 個交易日收盤）
+    """
+    dates = sorted(closes)
+    pos   = {d: i for i, d in enumerate(dates)}
+    for r in detail_rows:
+        r["mkt_lbl"] = "未知"
+        for n in range(1, 6):
+            r[f"ex{n}"] = None
+        d = r.get("rec_date")
+        if d not in pos:
+            continue
+        i      = pos[d]
+        series = [closes[x] for x in dates[:i + 1]]
+        c      = closes[d]
+        ma5    = sum(series[-5:]) / 5 if len(series) >= 5 else None
+        ma20   = sum(series[-20:]) / 20 if len(series) >= 20 else None
+        r["mkt_lbl"] = ma_position_label(c, ma5, ma20) or "未知"
+        for n in range(1, 6):
+            pnl = r.get(f"t{n}_pnl")
+            if pnl is not None and i + n < len(dates):
+                mret = (closes[dates[i + n]] / c - 1) * 100
+                r[f"ex{n}"] = round(pnl - mret, 2)
 
 
 # ── Google Sheets 連線 ─────────────────────────────────────────
@@ -1023,7 +1186,94 @@ def calc_win_rate_matrix(detail_rows):
                 "rate": f"{rate}%{suffix}" if rate is not None else "N/A",
                 "avg":  avg, "std": std, "n_codes": n_codes,
             })
-    sections.append(("【★推薦收盤買 vs 建議買進低點買 × T+1~T+5 勝率比較】", buy_vs_close))
+    sections.append(("【★推薦收盤買 vs 建議買進低點買 × T+1~T+5 勝率比較（⚠️低點買＝假設一定成交，勝率不可直接採信，見下方 v1.12 三個切面）】", buy_vs_close))
+
+    # ══ ★ v1.12 新增切面 ═════════════════════════════════════════
+    def _agg_row(key, pairs):
+        """pairs = [(pnl, code), ...] → 與 _stats 同格式的一列"""
+        pnls = [p for p, _ in pairs]
+        n    = len(pnls)
+        wins = sum(1 for p in pnls if p > 0)
+        avg  = round(sum(pnls) / n, 2) if n else None
+        std  = round(statistics.pstdev(pnls), 2) if n >= 2 else None
+        rate = round(wins / n * 100, 1) if n else None
+        suffix = "" if n >= MIN_SAMPLE else f" ⚠️樣本不足({n})"
+        return {"key": key, "n": n, "wins": wins,
+                "rate": f"{rate}%{suffix}" if rate is not None else "N/A",
+                "avg": avg, "std": std, "n_codes": len({c for _, c in pairs if c})}
+
+    # 切面 19：★ v1.12 買進低點位置拆分（原切面 18 的兩批相反偏誤分開看）
+    _BUY_LO = "買進低 < 推薦收盤（需回檔才買得到）"
+    _BUY_HI = "買進低 ≥ 推薦收盤（收盤已跌破區間）"
+    def _buy_pos(r):
+        b, bl = r.get("base_close"), r.get("buy_low")
+        if not b or not bl:
+            return None
+        return _BUY_LO if bl < b else _BUY_HI
+    split_rows = []
+    for pos_lbl in (_BUY_LO, _BUY_HI):
+        grp = [r for r in detail_rows if _buy_pos(r) == pos_lbl]
+        for n in (1, 3, 5):
+            for method, key in (("推薦收盤買", f"t{n}_pnl"),
+                                ("建議買進低點買，無成交檢查", f"t{n}_pnl_buy")):
+                pairs = [(r[key], r.get("code")) for r in grp if r.get(key) is not None]
+                split_rows.append(_agg_row(f"{pos_lbl}｜T+{n}（{method}）", pairs))
+    sections.append(("【★v1.12 買進低點位置拆分（買進低 vs 推薦收盤）× T+1/T+3/T+5】", split_rows))
+
+    # 切面 20：★ v1.12 掛單成交代理
+    #   買進低 ≥ 推薦收盤 → 市價（收盤）買；否則掛單，T+1..T+w 任一日收盤 ≤ 買進低 才算成交（成交價＝買進低）
+    #   T+1..T+w 有缺值且尚未成交 → 無法判斷，整筆排除；出場日一律晚於可成交日（w < e）
+    def _limit_sim(r, w, e):
+        b, bl, te = r.get("base_close"), r.get("buy_low"), r.get(f"t{e}")
+        if not b or not bl or te is None:
+            return None
+        base_pnl = r.get(f"t{e}_pnl")
+        if bl >= b:
+            return ("市價", base_pnl, base_pnl)
+        for k in range(1, w + 1):
+            tk = r.get(f"t{k}")
+            if tk is None:
+                return None
+            if tk <= bl:
+                return ("掛單成交", calc_pnl(bl, te), base_pnl)
+        return ("未成交", None, base_pnl)
+    sim_rows = []
+    for w, e in ((1, 3), (2, 3), (3, 5)):
+        lbl = f"掛單T+1內→T+{e}出場" if w == 1 else f"掛單T+1~T+{w}內→T+{e}出場"
+        res = [(r, _limit_sim(r, w, e)) for r in detail_rows]
+        res = [(r, x) for r, x in res if x is not None]
+        def _pairs(tag, idx):
+            return [(x[idx], r.get("code")) for r, x in res if x[0] in tag and x[idx] is not None]
+        sim_rows.append(_agg_row(f"{lbl}｜掛單成交", _pairs(("掛單成交",), 1)))
+        sim_rows.append(_agg_row(f"{lbl}｜市價（買進低≥收盤，直接收盤買）", _pairs(("市價",), 1)))
+        sim_rows.append(_agg_row(f"{lbl}｜成交合計（掛單成交＋市價）", _pairs(("掛單成交", "市價"), 1)))
+        sim_rows.append(_agg_row(f"{lbl}｜未成交（對照：若收盤買）", _pairs(("未成交",), 2)))
+        sim_rows.append(_agg_row(f"{lbl}｜同批全部收盤買（對照）", _pairs(("掛單成交", "市價", "未成交"), 2)))
+        filled = sum(1 for _, x in res if x[0] != "未成交")
+        sim_rows.append({"key": f"{lbl}｜成交率（勝出數欄＝成交筆數，勝率欄＝成交率）",
+                         "n": len(res), "wins": filled,
+                         "rate": f"{round(filled / len(res) * 100, 1)}%" if res else "N/A",
+                         "avg": None, "std": None,
+                         "n_codes": len({r.get("code") for r, _ in res if r.get("code")})})
+    sections.append(("【★v1.12 掛單成交代理（收盤≤建議買進低視為成交；只有收盤價，成交率偏保守）】", sim_rows))
+
+    # 切面 21~23：★ v1.12 大盤位置（需 FMTQIK；沒有資料時全歸「未知」）
+    sections.append(("【★v1.12 大盤位置（推薦日收盤 vs 月線／5日線）× T+1 勝率】",
+        _stats(detail_rows, lambda r: r.get("mkt_lbl") or "未知", "t1_pnl")))
+    sections.append(("【★v1.12 大盤位置（推薦日收盤 vs 月線／5日線）× T+3 勝率】",
+        _stats(detail_rows, lambda r: r.get("mkt_lbl") or "未知", "t3_pnl")))
+    ex_rows = []
+    for n in range(1, 6):
+        pairs = [(r[f"ex{n}"], r.get("code")) for r in detail_rows if r.get(f"ex{n}") is not None]
+        ex_rows.append(_agg_row(f"T+{n} 超額（個股−大盤；勝出＝跑贏大盤）", pairs))
+    for g in ("主榜", "觀察組", "v2限定候選"):
+        for n in (1, 3):
+            pairs = [(r[f"ex{n}"], r.get("code")) for r in detail_rows
+                     if str(r.get("group", "")).strip() == g and r.get(f"ex{n}") is not None]
+            ex_rows.append(_agg_row(f"{g}｜T+{n} 超額", pairs))
+    sections.append(("【★v1.12 大盤超額報酬（個股 T+N 損益 − 同期加權指數漲跌幅）】", ex_rows))
+    sections.append(("【★v1.12 大盤位置 × T+1 超額報酬（pp）】",
+        _stats(detail_rows, lambda r: r.get("mkt_lbl") or "未知", "ex1")))
 
     return sections
 
@@ -1196,17 +1446,21 @@ def write_history_sheet(ss, sections, n_records, scope_label, dry_run=False):
 # ── 主流程 ─────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="台灣股市推薦回測腳本 v1.10")
+    parser = argparse.ArgumentParser(description="台灣股市推薦回測腳本 v1.12.1")
     parser.add_argument("--days",    type=int, default=0,
                         help="只回測最近 N 天的推薦（0 = 全部）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只印結果，不寫 Google Sheets")
     parser.add_argument("--single",  action="store_true",
                         help="★ v1.1 單股回測模式（讀「回測設定」工作表）")
+    parser.add_argument("--no-index", action="store_true",
+                        help="★ v1.12 不抓加權指數（FMTQIK），大盤位置／超額報酬切面歸「未知」")
+    parser.add_argument("--refresh-index", action="store_true",
+                        help="★ v1.12.1 忽略加權指數本機快取（index_cache_bt.json），全部重抓")
     args = parser.parse_args()
 
     print("=" * 50)
-    print("  台灣股市推薦回測腳本 v1.10")
+    print("  台灣股市推薦回測腳本 v1.12.1")
     print("=" * 50)
 
     # ── dry-run 快速驗證 ──
@@ -1297,6 +1551,20 @@ def main():
                        reverse=True)
         for i, r in enumerate(day_rows, start=1):
             r["rank"] = i
+
+    # ── ★ v1.12 加權指數：大盤位置與超額報酬（失敗不影響其他切面）──
+    if args.no_index:
+        print("\nℹ️ --no-index：略過加權指數，大盤切面歸「未知」")
+        _closes = {}
+    else:
+        print("\n📏 抓加權指數（FMTQIK）...")
+        _rd = sorted(r["rec_date"] for r in detail_rows if r.get("rec_date"))
+        try:
+            _closes = load_index_closes(_rd[0], _rd[-1], use_cache=not args.refresh_index) if _rd else {}
+        except Exception as e:
+            print(f"  ⚠️ 加權指數抓取失敗，大盤切面歸「未知」：{e}")
+            _closes = {}
+    attach_market_context(detail_rows, _closes)
 
     valid_t1 = sum(1 for r in detail_rows if r.get("t1_pnl") is not None)
     print(f"  T+1 有效樣本：{valid_t1}/{len(detail_rows)} 筆"
