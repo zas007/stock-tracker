@@ -19,7 +19,7 @@ import subprocess, json, gspread, sys, os, time, re
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 
-VERSION = "v11.77"  # ← 每次 commit 只改這裡
+VERSION = "v11.78"  # ← 每次 commit 只改這裡
 
 # ★ v10：從獨立設定檔載入所有參數
 try:
@@ -52,6 +52,7 @@ try:
     MARKET_FLOW_KEEP_DAYS        = getattr(_cfg, "MARKET_FLOW_KEEP_DAYS", 50)     # ★ v11.65 大盤法人保留天數（v11.66：45→50，容納 31 個交易日）
     MARKET_FLOW_MIN_DAYS         = getattr(_cfg, "MARKET_FLOW_MIN_DAYS", 31)      # ★ v11.66 大盤法人歷史補抓目標（交易日，原 21）
     OTC_FETCH_MAX_TIME           = getattr(_cfg, "OTC_FETCH_MAX_TIME", 60)        # ★ v11.69 T54 上櫃行情下載時限（秒，原 20）
+    OTC_FETCH_ATTEMPTS           = getattr(_cfg, "OTC_FETCH_ATTEMPTS", 5)         # ★ v11.78 T81 上櫃行情最多嘗試次數（原固定 3 次；重試間隔 3／6／10／15 秒）
     INDEX_MA_MONTHS              = getattr(_cfg, "INDEX_MA_MONTHS", 14)           # ★ v11.65 加權指數均線往前抓幾個月 FMTQIK（v11.68：6→14，年線需 240 日）
     ALERT_MARGIN_HEALTH_ABS      = getattr(_cfg, "ALERT_MARGIN_HEALTH_ABS", 1500)
     ALERT_MARGIN_COUNT_YELLOW    = getattr(_cfg, "ALERT_MARGIN_COUNT_YELLOW", 5)   # ★ v11.67 原 2（排除 ETF 後依 16 日分布重估）
@@ -115,6 +116,7 @@ except ImportError:
     MARKET_FLOW_MIN_DAYS         = 31
     INDEX_MA_MONTHS              = 14
     OTC_FETCH_MAX_TIME           = 60
+    OTC_FETCH_ATTEMPTS           = 5
     ALERT_MARGIN_HEALTH_ABS      = 1500
     ALERT_MARGIN_COUNT_YELLOW    = 5
     ALERT_MARGIN_COUNT_RED       = 8
@@ -187,6 +189,23 @@ def curl_get(url, max_time=20):
         url
     ], capture_output=True)
     return result.stdout.decode("utf-8", errors="replace").strip()
+
+def curl_get_ex(url, max_time=20):
+    """
+    ★ v11.78 T81：與 curl_get 相同的請求（標頭保持一致），另外回傳 curl 結束碼與收到的位元組數，
+    讓呼叫端在失敗時能記錄原因（28＝逾時、18＝傳輸中斷、56＝連線被重設…）。curl_get 本身不動。
+    回傳 (text, returncode, nbytes)。
+    """
+    result = subprocess.run([
+        "curl", "-s", "--compressed", "--max-time", str(max_time),
+        "-c", COOKIE_FILE, "-b", COOKIE_FILE,
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "-H", "Referer: https://www.twse.com.tw/zh/trading/foreign/t86.html",
+        "-H", "Accept: application/json, text/plain, */*",
+        url
+    ], capture_output=True)
+    return (result.stdout.decode("utf-8", errors="replace").strip(),
+            result.returncode, len(result.stdout))
 
 def warm_up_cookie():
     subprocess.run([
@@ -538,25 +557,28 @@ def fetch_price_map_otc(date_str):
     url  = (f"https://www.tpex.org.tw/web/stock/aftertrading/daily_close_quotes"
             f"/stk_quote_result.php?d={d}&output=json")
 
-    for attempt in range(1, 4):   # 最多 3 次（1 + retry 2）
+    waits = [3, 6, 10, 15, 20]    # ★ v11.78 T81 重試間隔（秒）；次數由 OTC_FETCH_ATTEMPTS 決定
+    for attempt in range(1, OTC_FETCH_ATTEMPTS + 1):
         if attempt > 1:
-            print(f"  [otc] ⏳ 等待 3 秒後重試（{attempt - 1}/2）...")
-            time.sleep(3)
+            w = waits[min(attempt - 2, len(waits) - 1)]
+            print(f"  [otc] ⏳ 等待 {w} 秒後重試（{attempt - 1}/{OTC_FETCH_ATTEMPTS - 1}）...")
+            time.sleep(w)
 
         print(f"  [otc] 抓取上櫃行情（{date_str}）{'（重試）' if attempt > 1 else ''}...")
         try:
-            text = curl_get(url, max_time=OTC_FETCH_MAX_TIME)   # ★ v11.69 T54：納入 try、時限 60 秒
+            # ★ v11.69 T54：納入 try、時限 60 秒；★ v11.78 T81：改用 curl_get_ex，失敗時一併記錄 curl 結束碼與收到的位元組數
+            text, rc, nbytes = curl_get_ex(url, max_time=OTC_FETCH_MAX_TIME)
         except Exception as e:
             print(f"  [otc] ❌ 下載失敗：{e}")
             continue
         if not text or text.startswith("<") or text.startswith("Host"):
-            print("  [otc] ❌ 無回應")
+            print(f"  [otc] ❌ 無回應（curl 結束碼 {rc}、收到 {nbytes} bytes）")
             continue
         try:
             data  = json.loads(text)
             rows  = data["tables"][0].get("data", data["tables"][0].get("aaData", []))
         except Exception as e:
-            print(f"  [otc] ❌ 解析失敗：{e}")
+            print(f"  [otc] ❌ 解析失敗：{e}（curl 結束碼 {rc}、收到 {nbytes} bytes；開頭 {text[:60]!r}）")
             continue
 
         otc_map = {}
@@ -582,7 +604,7 @@ def fetch_price_map_otc(date_str):
             return dict(otc_map)
         print("  [otc] ❌ 解析結果為空")
 
-    print("  [otc] ❌ 重試 3 次仍失敗，回傳空表")
+    print(f"  [otc] ❌ {OTC_FETCH_ATTEMPTS} 次嘗試仍失敗，回傳空表（今天「收盤價歷史」會缺上櫃股，推薦股由補抓保底）")
     return {}
 
 
