@@ -5,9 +5,11 @@
 cd "$(dirname "$0")"
 
 export PYTHONWARNINGS="ignore::FutureWarning,ignore::Warning"
+# ★ v12：banner 版號直接讀 fetch_and_update.py 的 VERSION（不用再手改）
+VER=$(grep -m1 '^VERSION' fetch_and_update.py 2>/dev/null | cut -d'"' -f2)
 
 echo "========================================="
-echo " 台灣股市三大法人買超追蹤 v11.78"
+echo " 台灣股市三大法人買超追蹤 ${VER:-版本未知}"
 echo "========================================="
 echo ""
 echo "請選擇執行方式："
@@ -29,9 +31,12 @@ echo " 14) Telegram 指令 bot：本機前景執行（測試用，Ctrl+C 中止�
 echo " 15) Telegram 指令：在本機直接試一個指令（不經 Telegram，例如 /status）"
 echo " 16) 檢查假日：比對 config.py 的 HOLIDAYS 與證交所行事曆（只提示，不修改）"
 echo " 17) ★盤中一次啟動：盯盤 + Telegram 指令 bot（同一個終端機，建議 08:45 前啟動）"
+echo "  --- 模擬單（前向模擬；讀「明日關注」＋ ohlc_history.csv，T83）---"
+echo " 18) 模擬單：更新（寫 paper_trades.csv ＋「模擬單」「模擬績效」工作表）"
+echo " 19) 模擬單：dry-run（只印結果，不寫檔、不寫 Sheets）"
 echo "  0) 離開"
 echo ""
-read -p "請輸入選項 [0-17]: " choice
+read -p "請輸入選項 [0-19]: " choice
 echo ""
 
 case "$choice" in
@@ -143,12 +148,22 @@ case "$choice" in
         fi
         exit 0
         ;;
+    18)
+        echo "📒 模擬單：更新（讀明日關注＋OHLC，寫 CSV 與 Sheets）..."
+        echo ""
+        python3 -u paper_trade.py | tee -a log.txt
+        ;;
+    19)
+        echo "🧪 模擬單：dry-run（不寫檔、不寫 Sheets）..."
+        echo ""
+        python3 -u paper_trade.py --dry-run
+        ;;
     0)
         echo "👋 離開"
         exit 0
         ;;
     *)
-        echo "❌ 無效選項，請輸入 0~17"
+        echo "❌ 無效選項，請輸入 0~19"
         echo ""
         read -p "按 Enter 關閉..."
         exit 1

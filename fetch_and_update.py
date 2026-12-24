@@ -19,7 +19,7 @@ import subprocess, json, gspread, sys, os, time, re
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 
-VERSION = "v11.78"  # ← 每次 commit 只改這裡
+VERSION = "v13.44.82.202612231913"  # ← 格式 v{N}.{x}.{o}.{年月日時分}，規則見備忘錄「版本號規則」
 
 # ★ v10：從獨立設定檔載入所有參數
 try:
@@ -53,6 +53,10 @@ try:
     MARKET_FLOW_MIN_DAYS         = getattr(_cfg, "MARKET_FLOW_MIN_DAYS", 31)      # ★ v11.66 大盤法人歷史補抓目標（交易日，原 21）
     OTC_FETCH_MAX_TIME           = getattr(_cfg, "OTC_FETCH_MAX_TIME", 60)        # ★ v11.69 T54 上櫃行情下載時限（秒，原 20）
     OTC_FETCH_ATTEMPTS           = getattr(_cfg, "OTC_FETCH_ATTEMPTS", 5)         # ★ v11.78 T81 上櫃行情最多嘗試次數（原固定 3 次；重試間隔 3／6／10／15 秒）
+    OTC_FETCH_HARD_LIMIT         = getattr(_cfg, "OTC_FETCH_HARD_LIMIT", 120)   # ★ v13 T81 啟用停滯偵測時，單次下載的時限（秒）；OTC_STALL_TIME=0 時改用 OTC_FETCH_MAX_TIME
+    OTC_STALL_LIMIT_BPS          = getattr(_cfg, "OTC_STALL_LIMIT_BPS", 1000)   # ★ v13 T81 停滯門檻（線上壓縮後位元組／秒）；先設得很保守，只中止近乎斷線的連線，待 ⏱ 診斷行累積資料再校準
+    OTC_STALL_TIME               = getattr(_cfg, "OTC_STALL_TIME", 15)          # ★ v13 T81 連續低於門檻幾秒就中止並重試（含等待第一個位元組的時間）；0＝關閉停滯偵測
+    OTC_FETCH_TOTAL_BUDGET       = getattr(_cfg, "OTC_FETCH_TOTAL_BUDGET", 300) # ★ v13 T81 單次呼叫的總時限（秒）：超過就不再開始新的重試（時限拉長後避免 18:00 流程被拖太久）
     INDEX_MA_MONTHS              = getattr(_cfg, "INDEX_MA_MONTHS", 14)           # ★ v11.65 加權指數均線往前抓幾個月 FMTQIK（v11.68：6→14，年線需 240 日）
     ALERT_MARGIN_HEALTH_ABS      = getattr(_cfg, "ALERT_MARGIN_HEALTH_ABS", 1500)
     ALERT_MARGIN_COUNT_YELLOW    = getattr(_cfg, "ALERT_MARGIN_COUNT_YELLOW", 5)   # ★ v11.67 原 2（排除 ETF 後依 16 日分布重估）
@@ -117,6 +121,10 @@ except ImportError:
     INDEX_MA_MONTHS              = 14
     OTC_FETCH_MAX_TIME           = 60
     OTC_FETCH_ATTEMPTS           = 5
+    OTC_FETCH_HARD_LIMIT         = 120
+    OTC_STALL_LIMIT_BPS          = 1000
+    OTC_STALL_TIME               = 15
+    OTC_FETCH_TOTAL_BUDGET       = 300
     ALERT_MARGIN_HEALTH_ABS      = 1500
     ALERT_MARGIN_COUNT_YELLOW    = 5
     ALERT_MARGIN_COUNT_RED       = 8
@@ -190,22 +198,43 @@ def curl_get(url, max_time=20):
     ], capture_output=True)
     return result.stdout.decode("utf-8", errors="replace").strip()
 
-def curl_get_ex(url, max_time=20):
+_CURL_META_MARK = b"\n@@CURLMETA@@"
+_LAST_CURL_META = {}    # ★ v13 T81：最近一次 curl_get_ex 的線上統計 {"wire": 壓縮後線上位元組, "ttfb": 首位元組秒數, "speed": 線上平均 B/s}
+
+
+def curl_get_ex(url, max_time=20, speed_limit=None, speed_time=None):
     """
     ★ v11.78 T81：與 curl_get 相同的請求（標頭保持一致），另外回傳 curl 結束碼與收到的位元組數，
     讓呼叫端在失敗時能記錄原因（28＝逾時、18＝傳輸中斷、56＝連線被重設…）。curl_get 本身不動。
-    回傳 (text, returncode, nbytes)。
+    回傳 (text, returncode, nbytes)。nbytes 是解壓後的內容位元組數（與 v11.78 相同）。
+    ★ v13 T81：speed_limit／speed_time 同時給時啟用停滯偵測（線上速度連續 speed_time 秒低於 speed_limit B/s 就中止，
+      curl 結束碼 28；等待第一個位元組的時間也算）。另用 -w 取回線上壓縮後位元組、首位元組時間、線上平均速度，
+      存在 _LAST_CURL_META（回傳值形狀不變）。
     """
+    _extra = []
+    if speed_limit and speed_time:
+        _extra = ["--speed-limit", str(int(speed_limit)), "--speed-time", str(int(speed_time))]
     result = subprocess.run([
-        "curl", "-s", "--compressed", "--max-time", str(max_time),
+        "curl", "-s", "--compressed", "--max-time", str(max_time), *_extra,
+        "-w", "\n@@CURLMETA@@%{size_download} %{time_starttransfer} %{speed_download}",
         "-c", COOKIE_FILE, "-b", COOKIE_FILE,
         "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "-H", "Referer: https://www.twse.com.tw/zh/trading/foreign/t86.html",
         "-H", "Accept: application/json, text/plain, */*",
         url
     ], capture_output=True)
-    return (result.stdout.decode("utf-8", errors="replace").strip(),
-            result.returncode, len(result.stdout))
+    raw, meta = result.stdout, {}
+    k = raw.rfind(_CURL_META_MARK)
+    if k >= 0:
+        try:
+            a, b, c = raw[k + len(_CURL_META_MARK):].decode("ascii", errors="replace").split()
+            meta = {"wire": int(float(a)), "ttfb": float(b), "speed": float(c)}
+        except Exception:
+            meta = {}
+        raw = raw[:k]
+    _LAST_CURL_META.clear()
+    _LAST_CURL_META.update(meta)
+    return (raw.decode("utf-8", errors="replace").strip(), result.returncode, len(raw))
 
 def warm_up_cookie():
     subprocess.run([
@@ -430,6 +459,7 @@ def fetch_price_map_batch(date_str):
 
         price_map = {}
         amp_map   = {}
+        _ohlc_buf = {}   # ★ v12 OHLC 旁路收集（只記錄，不影響 price_map／amp_map）
 
         # ── 偵測 CSV 格式 ──────────────────────────────────────────
         if text.startswith("日期,"):
@@ -456,6 +486,7 @@ def fetch_price_map_batch(date_str):
                                 return {}, {}
 
                     code   = str(row[1]).strip()
+                    _ohlc_collect(_ohlc_buf, code, "TWSE", row[5], row[6], row[7], row[8], row[9], row[3])   # ★ v12
                     shares = float(row[3].replace(",", ""))
                     amount = float(row[4].replace(",", ""))
                     high   = float(row[6].replace(",", ""))
@@ -475,6 +506,7 @@ def fetch_price_map_batch(date_str):
                 except Exception:
                     continue
             if price_map:
+                _OHLC_CACHE.setdefault(date_str, {}).update(_ohlc_buf)   # ★ v12
                 print(f"  [batch] ✅ CSV 格式，{len(price_map)} 支")
                 return price_map, amp_map
             print(f"  [batch] ❌ CSV 解析成功但結果為空")
@@ -501,6 +533,7 @@ def fetch_price_map_batch(date_str):
             for row in data.get("data", []):
                 try:
                     code   = str(row[0]).strip()
+                    _ohlc_collect(_ohlc_buf, code, "TWSE", row[4], row[5], row[6], row[7], row[8], row[2])   # ★ v12
                     shares = float(str(row[2]).replace(",", ""))
                     amount = float(str(row[3]).replace(",", ""))
                     high   = float(str(row[5]).replace(",", ""))
@@ -520,6 +553,7 @@ def fetch_price_map_batch(date_str):
                 except Exception:
                     continue
 
+            _OHLC_CACHE.setdefault(date_str, {}).update(_ohlc_buf)   # ★ v12
             print(f"  [batch] ✅ JSON 格式，{len(price_map)} 支")
             return price_map, amp_map
 
@@ -530,6 +564,99 @@ def fetch_price_map_batch(date_str):
     print("  [batch] ❌ 重試 2 次仍失敗，改逐支抓取")
     return {}, {}
 
+
+
+# ★ v12 OHLC 旁路收集與本機存檔（供模擬單 paper_trade.py 使用）
+#   做法：fetch_price_map_batch／fetch_price_map_otc 解析每一列時順便把開高低收記到 _OHLC_CACHE（只記錄，
+#   不改 price_map 的 5 元素 tuple、不改函式回傳值、不多打任何 API）；執行時由 save_ohlc_history() 存到
+#   同資料夾的 ohlc_history.csv（本機檔、不進 Sheets、不受 31 天清理；請加入 .gitignore）。
+#   只存 4 位數代號（個股）與 00 開頭（ETF），排除權證等。同一天重跑會合併（新抓到的覆蓋同代號）。
+_OHLC_CACHE = {}      # {date_str: {code: (市場, 開, 高, 低, 收, 漲跌, 成交股數)}}
+_OHLC_SAVED_N = {}    # {date_str: 上次存檔時的檔數}，沒有新增就不重複存、不重複印
+OHLC_FILE   = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ohlc_history.csv")
+OHLC_HEADER = ["日期", "代號", "市場", "開盤", "最高", "最低", "收盤", "漲跌", "成交股數"]
+
+
+def _ohlc_num(x):
+    return float(str(x).replace(",", "").replace("+", "").strip())
+
+
+def _ohlc_collect(store, code, market, o, h, l, c, diff, shares):
+    """把一列行情的開高低收記進 store；任何解析失敗（無成交的 "--" 等）直接略過，不丟例外。"""
+    try:
+        o, h, l, c = _ohlc_num(o), _ohlc_num(h), _ohlc_num(l), _ohlc_num(c)
+        if min(o, h, l, c) <= 0:
+            return
+        try:
+            d = _ohlc_num(diff)
+        except Exception:
+            d = ""
+        try:
+            sh = int(_ohlc_num(shares))
+        except Exception:
+            sh = ""
+        store[str(code).strip()] = (market, o, h, l, c, d, sh)
+    except Exception:
+        return
+
+
+def _ohlc_wanted(code):
+    return bool(re.fullmatch(r"\d{4}", code)) or code.startswith("00")
+
+
+def save_ohlc_history(date_str, final=False):
+    """
+    ★ v12 把 _OHLC_CACHE[date_str] 合併寫入 ohlc_history.csv（日期,代號,市場,開盤,最高,最低,收盤,漲跌,成交股數）。
+    final=True（結尾再存一次，補入保底補抓才抓到的上櫃行情）：沒有資料或沒有新增時不印訊息。
+    任何錯誤只印警告，不影響主流程。
+    """
+    tmp = OHLC_FILE + ".tmp"
+    try:
+        new_rows = {c: v for c, v in (_OHLC_CACHE.get(date_str) or {}).items() if _ohlc_wanted(c)}
+        if not new_rows:
+            if not final:
+                print("  ℹ️ OHLC：本次執行沒有抓到全市場行情（--sheet-only／快取模式不抓行情），今日未存 OHLC")
+            return
+        if _OHLC_SAVED_N.get(date_str) == len(new_rows):
+            return
+        prefix, old_today, days = date_str + ",", {}, set()
+        with open(tmp, "w", encoding="utf-8", newline="") as out:
+            out.write(",".join(OHLC_HEADER) + "\n")
+            if os.path.exists(OHLC_FILE):
+                with open(OHLC_FILE, "r", encoding="utf-8", newline="") as f:
+                    next(f, None)                                  # 表頭
+                    for line in f:
+                        line = line.rstrip("\r\n")
+                        if not line:
+                            continue
+                        if line.startswith(prefix):
+                            p = line.split(",")
+                            if len(p) >= 9:
+                                old_today[p[1]] = line             # 今天舊資料先留著，下面用新抓到的覆蓋
+                        else:
+                            out.write(line + "\n")
+                            days.add(line.split(",", 1)[0])
+            merged = dict(old_today)
+            for c, (mk, o, h, l, cl, df, sh) in new_rows.items():
+                merged[c] = f"{date_str},{c},{mk},{o},{h},{l},{cl},{df},{sh}"
+            for c in sorted(merged):
+                out.write(merged[c] + "\n")
+        os.replace(tmp, OHLC_FILE)
+        _OHLC_SAVED_N[date_str] = len(new_rows)
+        n_tw  = sum(1 for v in merged.values() if v.split(",")[2] == "TWSE")
+        n_otc = sum(1 for v in merged.values() if v.split(",")[2] == "TPEX")
+        disp  = f"{date_str[:4]}/{date_str[4:6]}/{date_str[6:]}"
+        print(f"  📦 OHLC 存檔 {disp}：上市 {n_tw}／上櫃 {n_otc} 支 → {os.path.basename(OHLC_FILE)}（累計 {len(days | {date_str})} 天）")
+        if n_otc == 0 or n_tw == 0:
+            print(f"  ⚠️ OHLC：{'上櫃' if n_otc == 0 else '上市'}今日 0 筆（該行情本次沒抓到），"
+                  f"模擬單會缺這部分的開高低；若之後補抓成功，結尾會再存一次")
+    except Exception as e:
+        print(f"  ⚠️ OHLC 存檔失敗（不影響主流程）：{type(e).__name__}: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
 
 
 # ★ v11.73 T54（61a）：同一次執行內，上櫃行情（約 1 MB 以上）原本在 Step 2、保底補抓、族群補抓、
@@ -558,19 +685,46 @@ def fetch_price_map_otc(date_str):
             f"/stk_quote_result.php?d={d}&output=json")
 
     waits = [3, 6, 10, 15, 20]    # ★ v11.78 T81 重試間隔（秒）；次數由 OTC_FETCH_ATTEMPTS 決定
+    _start, _tries = time.time(), 0
     for attempt in range(1, OTC_FETCH_ATTEMPTS + 1):
         if attempt > 1:
+            if time.time() - _start >= OTC_FETCH_TOTAL_BUDGET:      # ★ v13 T81：總時限
+                print(f"  [otc] ⚠️ 本次呼叫已耗時 {time.time() - _start:.0f} 秒（總時限 {OTC_FETCH_TOTAL_BUDGET} 秒），不再重試")
+                break
             w = waits[min(attempt - 2, len(waits) - 1)]
             print(f"  [otc] ⏳ 等待 {w} 秒後重試（{attempt - 1}/{OTC_FETCH_ATTEMPTS - 1}）...")
             time.sleep(w)
 
         print(f"  [otc] 抓取上櫃行情（{date_str}）{'（重試）' if attempt > 1 else ''}...")
+        _tries += 1
+        # ★ v13 T81：停滯偵測＋較長時限，取代 12/22 的 20／20／30 秒階梯。
+        #   依據（12/23 全失敗日的 ⏱ 診斷）：完整內容解壓後約 2.03 MB；好日子數秒完成，慢日子平均只有 2～84 KB/s
+        #   （解壓後速度），其中 22～46 KB/s 是「慢但在前進」、給足時間可完成，階梯 20／20／30 秒對它們太短；
+        #   2～8 KB/s 的則是近乎卡死。門檻先設得很保守（線上 1000 B/s×15 秒＝幾乎沒有資料進來才中止），
+        #   時限拉到 120 秒；之後用 ⏱ 診斷行的線上位元組與壓縮比再校準。
+        _stall = OTC_STALL_TIME > 0
+        _mt = OTC_FETCH_HARD_LIMIT if _stall else OTC_FETCH_MAX_TIME
+        _t0 = time.time()
         try:
-            # ★ v11.69 T54：納入 try、時限 60 秒；★ v11.78 T81：改用 curl_get_ex，失敗時一併記錄 curl 結束碼與收到的位元組數
-            text, rc, nbytes = curl_get_ex(url, max_time=OTC_FETCH_MAX_TIME)
+            # ★ v11.69 T54：納入 try；★ v11.78 T81：改用 curl_get_ex，失敗時一併記錄 curl 結束碼與收到的位元組數
+            text, rc, nbytes = curl_get_ex(url, max_time=_mt,
+                                           speed_limit=OTC_STALL_LIMIT_BPS if _stall else None,
+                                           speed_time=OTC_STALL_TIME if _stall else None)
         except Exception as e:
             print(f"  [otc] ❌ 下載失敗：{e}")
             continue
+        # ★ v13 T81 診斷：每次嘗試（成功也印）的耗時、首位元組時間、線上（壓縮後）位元組與壓縮比、線上平均速度
+        _el = time.time() - _t0
+        _m = dict(_LAST_CURL_META)
+        _tail = (f"；時限 {_mt}s" + (f"、停滯偵測 <{OTC_STALL_LIMIT_BPS} B/s×{OTC_STALL_TIME}s" if _stall else "")
+                 + f"；curl 結束碼 {rc}" + ("（停滯偵測中止）" if (rc == 28 and _stall and _el < _mt - 2) else ""))
+        if _m and _m.get("wire"):
+            print(f"  [otc] ⏱ 第 {attempt} 次：耗時 {_el:.1f}s、首位元組 {_m.get('ttfb', 0):.1f}s、"
+                  f"線上 {_m['wire']:,} B／解壓後 {nbytes:,} B（{nbytes / _m['wire']:.1f}×）、"
+                  f"線上平均 {_m.get('speed', 0) / 1024:,.0f} KB/s{_tail}")
+        else:
+            print(f"  [otc] ⏱ 第 {attempt} 次：耗時 {_el:.1f}s、解壓後 {nbytes:,} B（無線上統計；"
+                  f"約 {nbytes / 1024 / max(_el, 0.001):,.0f} KB/s）{_tail}")
         if not text or text.startswith("<") or text.startswith("Host"):
             print(f"  [otc] ❌ 無回應（curl 結束碼 {rc}、收到 {nbytes} bytes）")
             continue
@@ -582,9 +736,11 @@ def fetch_price_map_otc(date_str):
             continue
 
         otc_map = {}
+        _ohlc_buf_otc = {}   # ★ v12 OHLC 旁路收集（只記錄，不影響 otc_map）
         for row in rows:
             try:
                 code    = str(row[0]).strip()
+                _ohlc_collect(_ohlc_buf_otc, code, "TPEX", row[4], row[5], row[6], row[2], row[3], row[8])   # ★ v12
                 close   = float(str(row[2]).replace(",", "").strip())
                 diff    = float(str(row[3]).replace(",", "").strip().replace("+", ""))
                 avg     = float(str(row[7]).replace(",", "").strip())
@@ -600,11 +756,12 @@ def fetch_price_map_otc(date_str):
 
         if otc_map:
             print(f"  [otc] ✅ {len(otc_map)} 支")
+            _OHLC_CACHE.setdefault(date_str, {}).update(_ohlc_buf_otc)   # ★ v12
             _OTC_MAP_CACHE[date_str] = otc_map
             return dict(otc_map)
         print("  [otc] ❌ 解析結果為空")
 
-    print(f"  [otc] ❌ {OTC_FETCH_ATTEMPTS} 次嘗試仍失敗，回傳空表（今天「收盤價歷史」會缺上櫃股，推薦股由補抓保底）")
+    print(f"  [otc] ❌ {_tries} 次嘗試仍失敗，回傳空表（今天「收盤價歷史」會缺上櫃股，推薦股由補抓保底）")
     return {}
 
 
@@ -5811,7 +5968,14 @@ def fetch_twse_holiday_table(year: int):
     rows = data.get("data") or []
     closures, skipped = parse_twse_holiday_rows(rows, year)
     if not closures:
-        print(f"  ⚠️ TWSE 假日月曆（{year}）解析不出休市日（回傳 {len(rows)} 列），API 格式可能已變更。前 2 列原始內容：{rows[:2]}")
+        # ★ v12 T82：API 目前忽略 queryYear、固定回傳 2027 年資料（2026/12/17 實測 2026／2027／2028 回傳相同）；
+        #   回傳年度與查詢年度不符時只印一行說明，不再印原始列。邏輯不變（仍回傳 None）
+        _yrs = sorted({(_parse_twse_date(r[0]) or "")[:4] for r in rows if r} - {""})
+        if rows and _yrs and str(year) not in _yrs:
+            print(f"  ⚠️ TWSE 假日月曆（{year}）API 回傳的是 {'、'.join(_yrs)} 年資料（共 {len(rows)} 列，疑似忽略 queryYear），"
+                  f"無法用於 {year} 年；不影響 HOLIDAYS（T82）")
+        else:
+            print(f"  ⚠️ TWSE 假日月曆（{year}）解析不出休市日（回傳 {len(rows)} 列），API 格式可能已變更。前 2 列原始內容：{rows[:2]}")
         return None
     return {"closures": closures, "skipped": skipped, "raw_n": len(rows)}
 
@@ -7006,6 +7170,9 @@ def main():
             if code not in current_prices:
                 current_prices[code] = val
 
+        # ★ v12 存今日 OHLC（模擬單用；fetch-only 也會走到這裡）
+        save_ohlc_history(date_str)
+
     # ★ 供 update_sector_sheet 補抓後重存快取用
     _CACHE_REF = {
         "foreign": foreign, "trust": trust, "dealer": dealer,
@@ -7135,6 +7302,7 @@ def main():
             if not _confirm_continue("繼續其他工作表？(Y/n)"):
                 _wait_close(); sys.exit(1)
 
+    save_ohlc_history(date_str, final=True)   # ★ v12 補入保底補抓才抓到的行情（沒有新增就不印）
     print(f"\n🎉 完成！")
     print(f"  https://docs.google.com/spreadsheets/d/{SPREADSHEET_ID}")
     _rotate_log()   # ★ v11.48 只有完整跑到這裡（確認成功）才清理舊 log，中途崩潰不會觸發
