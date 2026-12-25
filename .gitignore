@@ -27,7 +27,6 @@ intraday_log.txt
 intraday_monitor.lock
 tg_bot.lock
 index_cache_bt.json
-ohlc_history.csv*
-ohlc_history.csv*
 *.patch
 __pycache__/
+.DS_Store
