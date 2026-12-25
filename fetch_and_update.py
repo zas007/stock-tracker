@@ -19,7 +19,7 @@ import subprocess, json, gspread, sys, os, time, re
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 
-VERSION = "v13.44.82.202612231913"  # ← 格式 v{N}.{x}.{o}.{年月日時分}，規則見備忘錄「版本號規則」
+VERSION = "v13.44.82.202612251210"  # ← 格式 v{N}.{x}.{o}.{年月日時分}，規則見備忘錄「版本號規則」
 
 # ★ v10：從獨立設定檔載入所有參數
 try:
@@ -55,7 +55,7 @@ try:
     OTC_FETCH_ATTEMPTS           = getattr(_cfg, "OTC_FETCH_ATTEMPTS", 5)         # ★ v11.78 T81 上櫃行情最多嘗試次數（原固定 3 次；重試間隔 3／6／10／15 秒）
     OTC_FETCH_HARD_LIMIT         = getattr(_cfg, "OTC_FETCH_HARD_LIMIT", 120)   # ★ v13 T81 啟用停滯偵測時，單次下載的時限（秒）；OTC_STALL_TIME=0 時改用 OTC_FETCH_MAX_TIME
     OTC_STALL_LIMIT_BPS          = getattr(_cfg, "OTC_STALL_LIMIT_BPS", 1000)   # ★ v13 T81 停滯門檻（線上壓縮後位元組／秒）；先設得很保守，只中止近乎斷線的連線，待 ⏱ 診斷行累積資料再校準
-    OTC_STALL_TIME               = getattr(_cfg, "OTC_STALL_TIME", 15)          # ★ v13 T81 連續低於門檻幾秒就中止並重試（含等待第一個位元組的時間）；0＝關閉停滯偵測
+    OTC_STALL_TIME               = getattr(_cfg, "OTC_STALL_TIME", 30)          # ★ v13 T81 連續低於門檻幾秒就中止並重試（含等待第一個位元組的時間；12/24 實測首位元組 12.2 秒，故由 15 改 30）；0＝關閉停滯偵測
     OTC_FETCH_TOTAL_BUDGET       = getattr(_cfg, "OTC_FETCH_TOTAL_BUDGET", 300) # ★ v13 T81 單次呼叫的總時限（秒）：超過就不再開始新的重試（時限拉長後避免 18:00 流程被拖太久）
     INDEX_MA_MONTHS              = getattr(_cfg, "INDEX_MA_MONTHS", 14)           # ★ v11.65 加權指數均線往前抓幾個月 FMTQIK（v11.68：6→14，年線需 240 日）
     ALERT_MARGIN_HEALTH_ABS      = getattr(_cfg, "ALERT_MARGIN_HEALTH_ABS", 1500)
@@ -123,7 +123,7 @@ except ImportError:
     OTC_FETCH_ATTEMPTS           = 5
     OTC_FETCH_HARD_LIMIT         = 120
     OTC_STALL_LIMIT_BPS          = 1000
-    OTC_STALL_TIME               = 15
+    OTC_STALL_TIME               = 30
     OTC_FETCH_TOTAL_BUDGET       = 300
     ALERT_MARGIN_HEALTH_ABS      = 1500
     ALERT_MARGIN_COUNT_YELLOW    = 5
@@ -700,7 +700,8 @@ def fetch_price_map_otc(date_str):
         # ★ v13 T81：停滯偵測＋較長時限，取代 12/22 的 20／20／30 秒階梯。
         #   依據（12/23 全失敗日的 ⏱ 診斷）：完整內容解壓後約 2.03 MB；好日子數秒完成，慢日子平均只有 2～84 KB/s
         #   （解壓後速度），其中 22～46 KB/s 是「慢但在前進」、給足時間可完成，階梯 20／20／30 秒對它們太短；
-        #   2～8 KB/s 的則是近乎卡死。門檻先設得很保守（線上 1000 B/s×15 秒＝幾乎沒有資料進來才中止），
+        #   2～8 KB/s 的則是近乎卡死。門檻先設得很保守（線上 1000 B/s×30 秒＝幾乎沒有資料進來才中止；12/24 實測首位元組要 12.2 秒、壓縮比 1.0×，
+        #   停滯偵測連等待首位元組也算，15 秒餘裕太小，故用 30 秒），
         #   時限拉到 120 秒；之後用 ⏱ 診斷行的線上位元組與壓縮比再校準。
         _stall = OTC_STALL_TIME > 0
         _mt = OTC_FETCH_HARD_LIMIT if _stall else OTC_FETCH_MAX_TIME
@@ -3074,6 +3075,23 @@ def calc_margin_trend(margin_hist, code, days=5):
     return delta, label
 
 
+def _prices_with_late_otc(date_str, current_prices, label):
+    """
+    ★ v13 T81：上櫃行情在 Step 2 抓取失敗、同一次執行稍後（保底／族群補抓）才抓成功時，整份上櫃行情已在
+    _OTC_MAP_CACHE，但 current_prices 仍缺上櫃股，「成交量歷史」「收盤價歷史」就只寫約 1,3xx 筆（12/23 實例：
+    1,380／1,383 筆，正常日約 5,300～6,600；11/30、12/01 同樣）。這裡回傳「current_prices ＋ 缺的上櫃股」的複本，
+    不修改傳入的 current_prices，其他步驟行為不變。正常日 current_prices 已含整份上櫃，併入量為 0、不印訊息、回傳原物件。
+    """
+    late = _OTC_MAP_CACHE.get(date_str) or {}
+    add = {c: v for c, v in late.items() if c not in current_prices}
+    if not add:
+        return current_prices
+    merged = dict(current_prices)
+    merged.update(add)
+    print(f"  🔧 {label}：併入本次執行稍後補抓成功的上櫃行情 {len(add)} 支（Step 2 當時上櫃抓取失敗）")
+    return merged
+
+
 def update_volume_history(ss, date_str, current_prices):
     """
     ★ v11.31 將本次執行中的個股成交量寫入「成交量歷史」工作表（每日一批）。
@@ -3102,6 +3120,7 @@ def update_volume_history(ss, date_str, current_prices):
         kept = [r for r in existing if not (r and r[0] == disp)]
         kept = [headers] + kept
 
+    current_prices = _prices_with_late_otc(date_str, current_prices, "成交量歷史")   # ★ v13 T81
     new_rows = [
         [disp, code, vol]
         for code, (avg, close, vol, chg, vr) in current_prices.items()
@@ -3174,6 +3193,7 @@ def update_price_history(ss, date_str, current_prices):
         kept = [r for r in existing if not (r and r[0] == disp)]
         kept = [headers] + kept
 
+    current_prices = _prices_with_late_otc(date_str, current_prices, "收盤價歷史")   # ★ v13 T81
     new_rows = [
         [disp, code, close]
         for code, (avg, close, vol, chg, vr) in current_prices.items()
