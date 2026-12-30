@@ -19,7 +19,7 @@ import subprocess, json, gspread, sys, os, time, re
 from google.oauth2.service_account import Credentials
 from datetime import datetime, timedelta
 
-VERSION = "v13.44.82.202612251210"  # ← 格式 v{N}.{x}.{o}.{年月日時分}，規則見備忘錄「版本號規則」
+VERSION = "v14.44.82.202612291827"  # ← 格式 v{N}.{x}.{o}.{年月日時分}，規則見備忘錄「版本號規則」
 
 # ★ v10：從獨立設定檔載入所有參數
 try:
@@ -1975,11 +1975,14 @@ def fetch_ma5_batch(codes, date_str, price_hist=None, current_prices=None, ss=No
     """
 
     def _prev_trading_dates(base_date_str, n=9):
+        # ★ v14 T85：原本只排除週末，休市日（例：12/25）會被當成「缺資料的一天」，視窗裡每檔都少 1 天
+        #   （12/28、12/29 命中率 99.8% → 87.4%）；春節等連假時視窗內有效天數可能 <5，造成大量逐支補底。
+        #   改用 _is_trading_day()（HOLIDAYS＋TEMP_CLOSURES）；今日（base）一律保留，維持「最後一筆是今日」。
         base = datetime.strptime(base_date_str, "%Y%m%d")
         dates = []
         cur = base
         while len(dates) < n:
-            if cur.weekday() < 5:
+            if cur.weekday() < 5 and (cur == base or _is_trading_day(cur)):
                 dates.append(cur.strftime("%Y%m%d"))
             cur -= timedelta(days=1)
         return list(reversed(dates))  # 舊 → 新
@@ -2471,6 +2474,12 @@ def fetch_news_announcements(date_str):
         return _fetch_news_announcements_mops(date_str)
 
     seen_dates = sorted({r["date"] for r in all_rows if r["date"]})
+    # ★ v14 T84 診斷：每次印 API 內各日期的則數（最近 5 個），用來查「每個週一目標日命中 0 則」是不是 API 只放前一日資料
+    _dcnt = {}
+    for r in all_rows:
+        if r["date"]:
+            _dcnt[r["date"]] = _dcnt.get(r["date"], 0) + 1
+    print("  [news-openapi] API 日期分佈（最近 5 個）：" + ("、".join(f"{d}×{_dcnt[d]}" for d in sorted(_dcnt)[-5:]) or "（日期欄解析不出來）"))
     in_target  = [r for r in all_rows if r["date"] in targets]
     results, neutral = [], 0
     for r in in_target:
